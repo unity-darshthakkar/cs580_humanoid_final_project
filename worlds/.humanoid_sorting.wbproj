@@ -5,7 +5,7 @@ sceneTreePerspectives: 000000ff000000010000000300000026000000c0000000fa010000000
 maximizedDockId: -1
 centralWidgetVisible: 1
 orthographicViewHeight: 1
-textFiles: 0 "controllers/humanoid_controller/humanoid_controller.c"
+textFiles: 0 "controllers/nao_basketball/nao_basketball.py"
 consoles: Console:All:All
 renderingDevicePerspectives: NAO:CameraBottom;1;1;0;0
 renderingDevicePerspectives: NAO:CameraTop;1;1;0;0

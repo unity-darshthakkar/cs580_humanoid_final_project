@@ -58,25 +58,44 @@ CARRY_POSE = {
 }
 
 # Shot settings (all TUNE). ShoulderPitch: 0 = arms straight ahead, + = down, - = up.
-SHOT_PREP_SECONDS = 0.6   # settle into CARRY_POSE before swapping in the real ball
-SQUEEZE_ROLL = 0.06       # rad each arm moves inward past CARRY_POSE to squeeze the ball
-PIN_SECONDS = 0.4         # Supervisor holds the ball still while the arms close on it
-RELEASE_PITCH = 0.40      # let go when the shoulders pass this angle (~23 deg below horizontal)
-END_PITCH = -0.6          # where the upward sweep ends
-RELEASE_ROLL = 0.45       # rad each arm swings outward to let go
+#   "kinematic": the ball rides with the hands (forward kinematics) until release, then
+#                becomes a real physics ball. Reliable: no contact physics in the hands.
+#   "squeeze":   the real ball is held by the arms squeezing it (contact physics).
+SHOT_MODE = "kinematic"
+SHOT_PREP_SECONDS = 0.6   # settle into CARRY_POSE first (the guaranteed starting pose)
+WINDUP_PITCH = 1.10       # arms lower slowly to here before the throw (longer sweep)
+WINDUP_SPEED = 0.25       # wind-up speed, fraction of max shoulder speed
+WINDUP_TIMEOUT = 2.0
+RELEASE_PITCH = 0.50      # let go here. Later release (smaller value) = steeper launch.
+END_PITCH = -0.6          # where the sweep (and follow-through) ends
+RELEASE_ROLL = 0.45       # rad each arm swings outward at release to clear the ball
 SWEEP_TIMEOUT = 2.0       # safety: release anyway if the sweep takes longer than this
 FOLLOW_SECONDS = 2.0      # how long to watch the ball after release
-SLIP_DROP = 0.05          # ball falling this far during the sweep = it slipped out
 # Sweep speed as a fraction of the shoulders' max speed: one preset per hoop setup.
 SHOT_PRESETS = {1: 0.55, 2: 0.75, 3: 1.0}
 # 1.0 = pure physics. Above 1.0 multiplies the release velocity (an "assisted shot");
-# only use it if the measured release speed can't reach the hoop. See notes.
+# only use it if the measured release speed can't reach the hoop.
 RELEASE_BOOST = 1.0
+TRACE = True              # print the ball's position (torso frame) every step of the shot
+
+# Kinematic mode: shoulder pitch axis in the torso frame (x, z), meters. TUNE if the ball
+# drifts away from the hands during the wind-up (it should stay between the palms).
+SHOULDER_PIVOT_XZ = (0.0, 0.10)
+CLEAR_SECONDS = 0.06      # after release the ball flies kinematically this long, so the
+                          # hands are out of the way before it gets collisions back
+
+# Squeeze mode only
+SQUEEZE_ROLL = 0.15       # roll target inward of the ball; the torque limit sets the force
+SQUEEZE_TORQUE = 0.2      # fraction of the roll motors' max torque used while squeezing
+PIN_SECONDS = 0.4         # Supervisor holds the ball still while the arms close on it
+EJECT_TOL = 0.04          # ball this far (m) from the hands before release = it squirted out
+
+G = 9.81
 
 # --------------------------------------------------------------------------- states
 STANDING, SQUATTING, SQUATTED, PREPARING_GRIP, STANDING_UP = range(5)
-SHOT_PREP, SHOT_PIN, SHOT_SWEEP, SHOT_FOLLOW = range(5, 9)
-SHOT_STATES = (SHOT_PREP, SHOT_PIN, SHOT_SWEEP, SHOT_FOLLOW)
+SHOT_PREP, SHOT_PIN, SHOT_WINDUP, SHOT_SWEEP, SHOT_CLEAR, SHOT_FOLLOW = range(5, 11)
+SHOT_STATES = (SHOT_PREP, SHOT_PIN, SHOT_WINDUP, SHOT_SWEEP, SHOT_CLEAR, SHOT_FOLLOW)
 
 MOTION_FILES = {
     "forwards": "Forwards50.motion",
@@ -126,6 +145,12 @@ class NaoBasketball:
         self.shot_preset = 2
         self.shot_log = {}
         self.pin_target = None
+        self.fk_carry = False
+        self.prev_pitch = 0.0
+        self.clear_p0 = None
+        self.clear_v0 = None
+        self.pending_velocity = None
+        print(f"Basic time step: {self.ts} ms")
 
         self._init_fingers()
         self._init_arms()
@@ -162,7 +187,9 @@ class NaoBasketball:
     def _init_arms(self):
         self.arm = {name: self.robot.getDevice(name) for name in CARRY_POSE}
         self.l_pitch_sensor = self.arm["LShoulderPitch"].getPositionSensor()
+        self.r_pitch_sensor = self.arm["RShoulderPitch"].getPositionSensor()
         self.l_pitch_sensor.enable(self.ts)
+        self.r_pitch_sensor.enable(self.ts)
         print(f"Shoulder max speed: {self.arm['LShoulderPitch'].getMaxVelocity():.2f} rad/s")
 
     def _set_arm(self, name, angle, speed_frac=1.0):
@@ -174,10 +201,15 @@ class NaoBasketball:
         for name, angle in pose.items():
             self._set_arm(name, angle)
 
-    def _restore_arm_speed(self):
-        # Motion files only set positions, so a slowed motor would stay slow. Reset it.
+    def _restore_arms(self):
+        # Motion files only set positions, so a slowed or weakened motor would stay that way.
         for motor in self.arm.values():
             motor.setVelocity(motor.getMaxVelocity())
+            motor.setAvailableTorque(motor.getMaxTorque())
+
+    def _pitch(self):
+        """Average measured shoulder pitch of both arms."""
+        return 0.5 * (self.l_pitch_sensor.getValue() + self.r_pitch_sensor.getValue())
 
     # ---------------------------------------------------------------- motions
     def _load_motions(self):
@@ -226,15 +258,39 @@ class NaoBasketball:
         self.offset = list(CARRY_OFFSET)
 
     # ---------------------------------------------------------------- assisted grasp
-    def _carried_position(self):
-        """World position of the carry spot: torso position + R * offset."""
+    def _world_point(self, local):
+        """Torso-frame point -> world: torso position + R * local."""
         p = self.robot_node.getPosition()
         R = self.robot_node.getOrientation()
         if not (finite(p) and finite(R)):
             print("INVALID NAO POSE (NaN/Inf): reset the simulation.")
             return None
-        off = local_to_world(R, self.offset)
+        off = local_to_world(R, local)
         return [p[i] + off[i] for i in range(3)]
+
+    def _carried_position(self):
+        """World position of the fixed carry spot (arms in CARRY_POSE)."""
+        return self._world_point(self.offset)
+
+    def _fk_offset(self, delta):
+        """Forward kinematics: the carry spot rotated about the shoulder pitch axis by delta."""
+        px, pz = SHOULDER_PIVOT_XZ
+        rx, rz = self.offset[0] - px, self.offset[2] - pz
+        c, s = math.cos(delta), math.sin(delta)
+        return [px + rx * c + rz * s, self.offset[1], pz - rx * s + rz * c]
+
+    def _hand_position(self):
+        """World position of the spot between the hands, wherever the shoulders are now."""
+        delta = self._pitch() - CARRY_POSE["LShoulderPitch"]
+        return self._world_point(self._fk_offset(delta))
+
+    def _hand_velocity(self, omega):
+        """World velocity of that spot when the shoulders turn at omega rad/s."""
+        delta = self._pitch() - CARRY_POSE["LShoulderPitch"]
+        px, pz = SHOULDER_PIVOT_XZ
+        x, _, z = self._fk_offset(delta)
+        local_v = [omega * (z - pz), 0.0, -omega * (x - px)]
+        return local_to_world(self.robot_node.getOrientation(), local_v)
 
     def _park_real_ball(self):
         self.ball_tr.setSFVec3f(list(self.park))
@@ -275,10 +331,11 @@ class NaoBasketball:
         return True
 
     def _follow_ball(self):
-        if self.ball_attached:
-            target = self._carried_position()
-            if target is not None:
-                self.visual_tr.setSFVec3f(target)
+        if not self.ball_attached:
+            return
+        target = self._hand_position() if self.fk_carry else self._carried_position()
+        if target is not None:
+            self.visual_tr.setSFVec3f(target)
 
     def drop_ball(self):
         """Put the real ball just in front of the hands and let it fall."""
@@ -300,7 +357,7 @@ class NaoBasketball:
         self.hand_target = HAND_OPEN
         print("Ball dropped.")
 
-    # ---------------------------------------------------------------- physics shot
+    # ---------------------------------------------------------------- shot
     def start_shot(self):
         if not self.ball_attached:
             print("Pick up the ball first.")
@@ -309,12 +366,13 @@ class NaoBasketball:
             self.current_motion.stop()
             self.current_motion = None
         self._set_arm_pose(CARRY_POSE)  # guaranteed starting pose
+        self.shot_log = {}
         self._enter(SHOT_PREP)
-        print(f"Shot preset {self.shot_preset} "
+        print(f"Shot ({SHOT_MODE} mode), preset {self.shot_preset} "
               f"({SHOT_PRESETS[self.shot_preset]:.0%} of max shoulder speed).")
 
     def _handoff_to_physics(self):
-        """Swap the look-alike for the real ball at the exact same spot, then squeeze."""
+        """Squeeze mode: swap the look-alike for the real ball at the same spot, then squeeze."""
         target = self._carried_position()
         if target is None:
             return False
@@ -324,37 +382,118 @@ class NaoBasketball:
         self.ball_tr.setSFVec3f(target)
         self.ball.resetPhysics()
         self.ball.setVelocity([0.0] * 6)
+        # Force-limited squeeze: aim past the ball, but cap the torque so the arms press gently
+        # instead of crushing into it (deep overlap makes the ball shoot out when let go).
+        for name in ("LShoulderRoll", "RShoulderRoll"):
+            motor = self.arm[name]
+            motor.setAvailableTorque(SQUEEZE_TORQUE * motor.getMaxTorque())
         # LShoulderRoll + = outward, RShoulderRoll - = outward, so these move both arms inward.
         self._set_arm("LShoulderRoll", CARRY_POSE["LShoulderRoll"] - SQUEEZE_ROLL)
         self._set_arm("RShoulderRoll", CARRY_POSE["RShoulderRoll"] + SQUEEZE_ROLL)
         return True
 
     def _pin_ball(self):
-        """Hold the real ball still while the arms close on it (it would fall otherwise)."""
+        """Squeeze mode: hold the real ball still while the arms close on it."""
         self.ball_tr.setSFVec3f(self.pin_target)
         self.ball.setVelocity([0.0] * 6)
+
+    def _start_windup(self):
+        self._set_arm("LShoulderPitch", WINDUP_PITCH, WINDUP_SPEED)
+        self._set_arm("RShoulderPitch", WINDUP_PITCH, WINDUP_SPEED)
+        self._enter(SHOT_WINDUP)
 
     def _start_sweep(self):
         frac = SHOT_PRESETS[self.shot_preset]
         self._set_arm("LShoulderPitch", END_PITCH, frac)
         self._set_arm("RShoulderPitch", END_PITCH, frac)
+        self.prev_pitch = self._pitch()
+        self._enter(SHOT_SWEEP)
 
-    def _release(self):
+    def _squeeze_ejected(self, phase):
+        """Squeeze mode: did the ball leave the hands before release?"""
+        if SHOT_MODE != "squeeze":
+            return False
+        hand = self._hand_position()
+        ball = self.ball.getPosition()
+        if hand is None:
+            return False
+        gap = math.sqrt(sum((ball[i] - hand[i]) ** 2 for i in range(3)))
+        if gap <= EJECT_TOL:
+            return False
+        v = self.ball.getVelocity()
+        print(f"Ball left the hands early during the {phase}: {gap * 100:.0f} cm from the hands, "
+              f"moving {math.sqrt(sum(c * c for c in v[:3])):.2f} m/s.")
+        self.shot_log = {"release": list(ball), "peak": ball[2], "landing": None}
+        self._enter(SHOT_FOLLOW)
+        return True
+
+    def _release(self, omega):
+        # Spread the arms so they clear the ball; the sweep keeps going as a follow-through.
         self._set_arm("LShoulderRoll", CARRY_POSE["LShoulderRoll"] + RELEASE_ROLL)
         self._set_arm("RShoulderRoll", CARRY_POSE["RShoulderRoll"] - RELEASE_ROLL)
         self.hand_target = HAND_OPEN
 
-        v = list(self.ball.getVelocity())
+        if SHOT_MODE == "squeeze":
+            pos = list(self.ball.getPosition())
+            v = list(self.ball.getVelocity()[:3])
+        else:
+            pos = self._hand_position()
+            v = self._hand_velocity(omega)
+            self.ball_attached = False
+            self.fk_carry = False
         if RELEASE_BOOST != 1.0:
-            v[:3] = [c * RELEASE_BOOST for c in v[:3]]
-            self.ball.setVelocity(v)
-        pos = self.ball.getPosition()
+            v = [c * RELEASE_BOOST for c in v]
+            if SHOT_MODE == "squeeze":
+                self.ball.setVelocity(v + [0.0, 0.0, 0.0])
+
         horizontal = math.hypot(v[0], v[1])
         speed = math.hypot(horizontal, v[2])
         angle = math.degrees(math.atan2(v[2], horizontal))
         self.shot_log = {"release": list(pos), "peak": pos[2], "landing": None}
-        print(f"RELEASE: {speed:.2f} m/s at {angle:.0f} deg, height {pos[2]:.2f} m"
-              + (f" (boost x{RELEASE_BOOST})" if RELEASE_BOOST != 1.0 else ""))
+        print(f"RELEASE at pitch {self._pitch():.2f}: {speed:.2f} m/s at {angle:.0f} deg, "
+              f"height {pos[2]:.2f} m" + (f" (boost x{RELEASE_BOOST})" if RELEASE_BOOST != 1.0 else ""))
+
+        if SHOT_MODE == "squeeze":
+            self._enter(SHOT_FOLLOW)
+        else:
+            self.clear_p0, self.clear_v0 = pos, v
+            self._enter(SHOT_CLEAR)
+
+    def _update_clear(self):
+        """Kinematic mode: fly the look-alike ballistically, then hand over to the real ball."""
+        t = self.phase_time
+        p = [self.clear_p0[i] + self.clear_v0[i] * t for i in range(3)]
+        p[2] -= 0.5 * G * t * t
+        if t < CLEAR_SECONDS:
+            self.visual_tr.setSFVec3f(p)
+            return
+        v = list(self.clear_v0)
+        v[2] -= G * (t + self.dt)  # it waits one step before the velocity is applied
+        self.visual_tr.setSFVec3f(list(VISUAL_PARK))
+        self.ball_tr.setSFVec3f(p)
+        self.ball.resetPhysics()
+        # resetPhysics() is applied after setVelocity() within the same step and would wipe it
+        # out, so the velocity is set on the next step (see _update_shot, SHOT_FOLLOW).
+        self.pending_velocity = v + [0.0, 0.0, 0.0]
+        self._enter(SHOT_FOLLOW)
+
+    def _trace(self, phase):
+        """Print where the ball is relative to the torso (x fwd, y left, z up)."""
+        if not TRACE:
+            return
+        physical = SHOT_MODE == "squeeze" or self.posture == SHOT_FOLLOW
+        pos = self.ball.getPosition() if physical else self._hand_position()
+        p = self.robot_node.getPosition()
+        R = self.robot_node.getOrientation()
+        if pos is None or not (finite(p) and finite(R)):
+            return
+        loc = world_to_local(R, [pos[i] - p[i] for i in range(3)])
+        line = (f"[{phase:6s}] t={self.phase_time:.3f}s pitch={self._pitch():+.2f} "
+                f"ball=({loc[0]:+.3f}, {loc[1]:+.3f}, {loc[2]:+.3f})")
+        if physical:
+            v = self.ball.getVelocity()
+            line += f" speed={math.sqrt(sum(c * c for c in v[:3])):.2f}"
+        print(line)
 
     def _track_ball(self):
         pos = self.ball.getPosition()
@@ -374,28 +513,47 @@ class NaoBasketball:
 
     def _update_shot(self):
         self.phase_time += self.dt
-        if self.posture == SHOT_PREP:
+        state = self.posture
+        if state == SHOT_PREP:
             if self.phase_time >= SHOT_PREP_SECONDS:
-                self._enter(SHOT_PIN if self._handoff_to_physics() else STANDING)
-        elif self.posture == SHOT_PIN:
+                if SHOT_MODE == "squeeze":
+                    self._enter(SHOT_PIN if self._handoff_to_physics() else STANDING)
+                else:
+                    self.fk_carry = True  # ball now follows the hands, not the torso
+                    self._start_windup()
+        elif state == SHOT_PIN:
             self._pin_ball()
+            self._trace("pin")
             if self.phase_time >= PIN_SECONDS:
+                self._start_windup()
+        elif state == SHOT_WINDUP:
+            if self._squeeze_ejected("wind-up"):
+                return
+            self._trace("windup")
+            if abs(self._pitch() - WINDUP_PITCH) < 0.02 or self.phase_time >= WINDUP_TIMEOUT:
                 self._start_sweep()
-                self._enter(SHOT_SWEEP)
-        elif self.posture == SHOT_SWEEP:
-            if self.ball.getPosition()[2] < self.pin_target[2] - SLIP_DROP:
-                print("Ball slipped out of the squeeze: raise SQUEEZE_ROLL or the ball's friction.")
-                self.shot_log = {"release": list(self.ball.getPosition()), "peak": 0.0, "landing": None}
-                self._enter(SHOT_FOLLOW)
-            elif (self.l_pitch_sensor.getValue() <= RELEASE_PITCH
-                  or self.phase_time >= SWEEP_TIMEOUT):
-                self._release()
-                self._enter(SHOT_FOLLOW)
-        elif self.posture == SHOT_FOLLOW:
+        elif state == SHOT_SWEEP:
+            if self._squeeze_ejected("sweep"):
+                return
+            self._trace("sweep")
+            pitch = self._pitch()
+            omega = (pitch - self.prev_pitch) / self.dt
+            self.prev_pitch = pitch
+            if pitch <= RELEASE_PITCH or self.phase_time >= SWEEP_TIMEOUT:
+                self._release(omega)
+        elif state == SHOT_CLEAR:
+            self._update_clear()
+        elif state == SHOT_FOLLOW:
+            if self.pending_velocity is not None:
+                self.ball.setVelocity(self.pending_velocity)
+                self.pending_velocity = None
             self._track_ball()
+            if self.phase_time <= 0.25:
+                self._trace("flight")
             if self.phase_time >= FOLLOW_SECONDS:
                 self._report_shot()
-                self._restore_arm_speed()
+                self._restore_arms()
+                self.fk_carry = False
                 self._enter(STANDING)
 
     # ---------------------------------------------------------------- posture

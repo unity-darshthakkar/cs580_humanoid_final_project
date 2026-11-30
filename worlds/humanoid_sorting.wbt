@@ -7,6 +7,7 @@ EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/project
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/balls/protos/Ball.proto"
 
 WorldInfo {
+  basicTimeStep 16
 }
 Viewpoint {
   orientation 0.04411867526871556 -0.02667662774444968 -0.9986700656496708 4.228022620363798
