@@ -77,7 +77,7 @@ FOLLOW_SECONDS = 2.0      # how long to watch the ball after release
 SHOT_PRESETS = {1: 0.55, 2: 0.75, 3: 1.0}
 # 1.0 = pure physics. Above 1.0 multiplies the release velocity (an "assisted shot");
 # only use it if the measured release speed can't reach the hoop.
-RELEASE_BOOST = 2.3
+RELEASE_BOOST = 2.6
 TRACE = True              # print the ball's position (torso frame) every step of the shot
 
 # Kinematic mode: shoulder pitch axis in the torso frame (x, z), meters. TUNE if the ball
