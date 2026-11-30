@@ -9,13 +9,15 @@ Keys
   K            squat                          G          grip test (stay squatted)
   L            grip + stand up                H          drop the ball
   1 / 2 / 3    choose shot preset             O          shoot (physics throw)
+  SHIFT+arrows, F / B   while holding the ball: nudge it 1 cm (tune CARRY_OFFSET)
 
 How the ball works
   * Pickup and carrying use the assisted grasp: the real ball is parked away and a
     collision-free look-alike is "snapped" to a fixed spot between the hands.
-  * The shot is real physics: the real ball is put back between the hands, the
-    Supervisor holds it still while the arms squeeze it, then the arms sweep up and
-    spread apart to let go. Only the sweep speed changes between the 3 presets.
+  * The shot: the arms wind up and sweep upward. In "kinematic" mode (default) the ball
+    follows the hands by forward kinematics, and at release it becomes a real physics
+    ball with the hands' velocity. In "squeeze" mode the real ball is held by the arms
+    squeezing it. Only the sweep speed changes between the 3 presets.
 """
 import math
 
@@ -40,7 +42,7 @@ GRASP_MAX_Y = 0.19
 # Fixed carry spot between the hands, in the torso frame. TUNE: do one grab where the
 # ball sits perfectly between the hands, copy the "Measured offset" this controller
 # prints, and paste it here. Every later grab snaps the ball to this exact spot.
-CARRY_OFFSET = (0.20, 0.00, -0.05)
+CARRY_OFFSET = (0.18, 0.00, -0.02)
 
 # Where the real ball waits while the robot carries the look-alike. If the world has a
 # DEF PARKING_PAD (see notes), the ball goes far outside the arena, out of camera view.
@@ -75,7 +77,7 @@ FOLLOW_SECONDS = 2.0      # how long to watch the ball after release
 SHOT_PRESETS = {1: 0.55, 2: 0.75, 3: 1.0}
 # 1.0 = pure physics. Above 1.0 multiplies the release velocity (an "assisted shot");
 # only use it if the measured release speed can't reach the hoop.
-RELEASE_BOOST = 1.0
+RELEASE_BOOST = 2.3
 TRACE = True              # print the ball's position (torso frame) every step of the shot
 
 # Kinematic mode: shoulder pitch axis in the torso frame (x, z), meters. TUNE if the ball
@@ -96,6 +98,21 @@ G = 9.81
 STANDING, SQUATTING, SQUATTED, PREPARING_GRIP, STANDING_UP = range(5)
 SHOT_PREP, SHOT_PIN, SHOT_WINDUP, SHOT_SWEEP, SHOT_CLEAR, SHOT_FOLLOW = range(5, 11)
 SHOT_STATES = (SHOT_PREP, SHOT_PIN, SHOT_WINDUP, SHOT_SWEEP, SHOT_CLEAR, SHOT_FOLLOW)
+
+# Keys that act every step while held (others fire once per press).
+HOLD_KEYS = {ord("W"), ord("S"), ord("A"), ord("D"),
+             Keyboard.LEFT, Keyboard.RIGHT, Keyboard.UP, Keyboard.DOWN}
+
+# While holding the ball: move the carry spot 1 cm (torso frame: 0 = x fwd, 1 = y left, 2 = z up).
+NUDGE = 0.01
+NUDGE_KEYS = {
+    Keyboard.SHIFT + Keyboard.UP: (2, +NUDGE),     # up
+    Keyboard.SHIFT + Keyboard.DOWN: (2, -NUDGE),   # down
+    Keyboard.SHIFT + Keyboard.LEFT: (1, +NUDGE),   # left
+    Keyboard.SHIFT + Keyboard.RIGHT: (1, -NUDGE),  # right
+    ord("F"): (0, +NUDGE),                         # forward (away from the chest)
+    ord("B"): (0, -NUDGE),                         # back (toward the chest)
+}
 
 MOTION_FILES = {
     "forwards": "Forwards50.motion",
@@ -256,6 +273,7 @@ class NaoBasketball:
             self.visual_tr.setSFVec3f(list(VISUAL_PARK))
         self.ball_attached = False
         self.offset = list(CARRY_OFFSET)
+        self.offset_tuned = False
 
     # ---------------------------------------------------------------- assisted grasp
     def _world_point(self, local):
@@ -320,7 +338,8 @@ class NaoBasketball:
             print("Grasp not engaged: the ball isn't in front of both hands.")
             return False
 
-        self.offset = list(CARRY_OFFSET)  # snap: same spot between the hands every grab
+        if not self.offset_tuned:
+            self.offset = list(CARRY_OFFSET)  # snap: same spot between the hands every grab
         target = self._carried_position()
         if target is None:
             return False
@@ -603,8 +622,20 @@ class NaoBasketball:
         self._follow_ball()
 
     # ---------------------------------------------------------------- keyboard
-    def handle_key(self, key):
+    def handle_key(self, key, new_press=True):
         if self.posture in SHOT_STATES:
+            return
+        # Walking/turning/finger keys repeat while held; everything else fires once per press.
+        if not new_press and key not in HOLD_KEYS:
+            return
+
+        # Carry-offset tuning: nudge the held ball 1 cm at a time, then paste the printed line.
+        if self.ball_attached and key in NUDGE_KEYS:
+            axis, step = NUDGE_KEYS[key]
+            self.offset[axis] += step
+            self.offset_tuned = True  # keep the tuned spot for later grabs this session
+            x, y, z = self.offset
+            print(f"CARRY_OFFSET = ({x:.3f}, {y:.3f}, {z:.3f})")
             return
 
         if key == Keyboard.UP:
@@ -666,12 +697,15 @@ class NaoBasketball:
 def main():
     nao = NaoBasketball()
     print("NAO: W/S walk, A/D sidestep, LEFT/RIGHT turn, UP open, DOWN fist, K squat, "
-          "G grip test, L grip+stand, H drop, 1/2/3 shot preset, O shoot.")
+          "G grip test, L grip+stand, H drop, 1/2/3 shot preset, O shoot.\n"
+          "While holding the ball: SHIFT+arrows move it up/down/left/right, F/B forward/back.")
+    last_key = -1
     while nao.robot.step(nao.ts) != -1:
         nao.update()
         key = nao.keyboard.getKey()
         if key != -1:
-            nao.handle_key(key)
+            nao.handle_key(key, new_press=(key != last_key))
+        last_key = key
 
 
 if __name__ == "__main__":
