@@ -1,0 +1,520 @@
+"""
+CS580 NAO Basketball controller (Python port of humanoid_controller.c).
+
+Still keyboard-driven for testing; the autonomous state machine is the next step.
+
+Keys
+  W / S        walk forward / backward        A / D      sidestep left / right
+  LEFT / RIGHT turn 60 degrees                UP / DOWN  open / close fingers
+  K            squat                          G          grip test (stay squatted)
+  L            grip + stand up                H          drop the ball
+  1 / 2 / 3    choose shot preset             O          shoot (physics throw)
+
+How the ball works
+  * Pickup and carrying use the assisted grasp: the real ball is parked away and a
+    collision-free look-alike is "snapped" to a fixed spot between the hands.
+  * The shot is real physics: the real ball is put back between the hands, the
+    Supervisor holds it still while the arms squeeze it, then the arms sweep up and
+    spread apart to let go. Only the sweep speed changes between the 3 presets.
+"""
+import math
+
+from controller import Keyboard, Motion, Supervisor
+
+# --------------------------------------------------------------------------- settings
+MOTION_DIR = "../../motions/"
+
+# Fingers (phalanx motors): 0.96 = open, 0.0 = fist
+PHALANX_COUNT = 8
+HAND_OPEN = 0.96
+HAND_CLOSED = 0.0
+HAND_CARRY = 0.25
+HAND_CLOSE_SECONDS = 1.8
+GRIP_SETTLE_SECONDS = 1.0
+
+# Assisted grasp gate. Torso frame: x forward, y left, z up (meters).
+GRASP_MAX_DISTANCE = 0.43
+GRASP_X_RANGE = (0.03, 0.36)
+GRASP_MAX_Y = 0.19
+
+# Fixed carry spot between the hands, in the torso frame. TUNE: do one grab where the
+# ball sits perfectly between the hands, copy the "Measured offset" this controller
+# prints, and paste it here. Every later grab snaps the ball to this exact spot.
+CARRY_OFFSET = (0.20, 0.00, -0.05)
+
+# Where the real ball waits while the robot carries the look-alike. If the world has a
+# DEF PARKING_PAD (see notes), the ball goes far outside the arena, out of camera view.
+# Otherwise it falls back to the arena corner the C controller used.
+PARK_ON_PAD = (20.0, 20.0, 0.065)
+PARK_FALLBACK = (4.5, 4.5, 0.065)
+VISUAL_PARK = (205.0, 205.0, -5.0)
+BALL_RADIUS = 0.06
+
+# Arm pose at the end of Squat.motion / StandFromSquat.motion.
+# It is the carry pose AND the guaranteed starting pose of every shot.
+CARRY_POSE = {
+    "LShoulderPitch": 0.68, "LShoulderRoll": 0.108, "LElbowRoll": -0.46, "LWristYaw": -1.35,
+    "RShoulderPitch": 0.68, "RShoulderRoll": -0.108, "RElbowRoll": 0.46, "RWristYaw": 1.35,
+}
+
+# Shot settings (all TUNE). ShoulderPitch: 0 = arms straight ahead, + = down, - = up.
+SHOT_PREP_SECONDS = 0.6   # settle into CARRY_POSE before swapping in the real ball
+SQUEEZE_ROLL = 0.06       # rad each arm moves inward past CARRY_POSE to squeeze the ball
+PIN_SECONDS = 0.4         # Supervisor holds the ball still while the arms close on it
+RELEASE_PITCH = 0.40      # let go when the shoulders pass this angle (~23 deg below horizontal)
+END_PITCH = -0.6          # where the upward sweep ends
+RELEASE_ROLL = 0.45       # rad each arm swings outward to let go
+SWEEP_TIMEOUT = 2.0       # safety: release anyway if the sweep takes longer than this
+FOLLOW_SECONDS = 2.0      # how long to watch the ball after release
+SLIP_DROP = 0.05          # ball falling this far during the sweep = it slipped out
+# Sweep speed as a fraction of the shoulders' max speed: one preset per hoop setup.
+SHOT_PRESETS = {1: 0.55, 2: 0.75, 3: 1.0}
+# 1.0 = pure physics. Above 1.0 multiplies the release velocity (an "assisted shot");
+# only use it if the measured release speed can't reach the hoop. See notes.
+RELEASE_BOOST = 1.0
+
+# --------------------------------------------------------------------------- states
+STANDING, SQUATTING, SQUATTED, PREPARING_GRIP, STANDING_UP = range(5)
+SHOT_PREP, SHOT_PIN, SHOT_SWEEP, SHOT_FOLLOW = range(5, 9)
+SHOT_STATES = (SHOT_PREP, SHOT_PIN, SHOT_SWEEP, SHOT_FOLLOW)
+
+MOTION_FILES = {
+    "forwards": "Forwards50.motion",
+    "backwards": "Backwards.motion",
+    "backwards_carry": "BackwardsCarry.motion",
+    "side_left": "SideStepLeft.motion",
+    "side_left_carry": "SideStepLeftCarry.motion",
+    "side_right": "SideStepRight.motion",
+    "side_right_carry": "SideStepRightCarry.motion",
+    "turn_left": "TurnLeft60.motion",
+    "turn_right": "TurnRight60.motion",
+    "squat": "Squat.motion",
+    "stand_from_squat": "StandFromSquat.motion",
+}
+
+
+# --------------------------------------------------------------------------- math helpers
+def finite(values):
+    """True if every value is a real, reasonably sized number (guards against NaN poses)."""
+    return values is not None and all(math.isfinite(x) and abs(x) < 1000.0 for x in values)
+
+
+def local_to_world(R, v):
+    """Rotate a torso-frame vector into the world frame. R = row-major 3x3 (9 values)."""
+    return [R[3 * i] * v[0] + R[3 * i + 1] * v[1] + R[3 * i + 2] * v[2] for i in range(3)]
+
+
+def world_to_local(R, v):
+    """Rotate a world vector into the torso frame (multiply by R transposed)."""
+    return [R[i] * v[0] + R[3 + i] * v[1] + R[6 + i] * v[2] for i in range(3)]
+
+
+# --------------------------------------------------------------------------- controller
+class NaoBasketball:
+    def __init__(self):
+        self.robot = Supervisor()
+        self.ts = int(self.robot.getBasicTimeStep())
+        self.dt = self.ts / 1000.0
+        self.keyboard = self.robot.getKeyboard()
+        self.keyboard.enable(self.ts)
+
+        self.posture = STANDING
+        self.phase_time = 0.0
+        self.grip_settle = 0.0
+        self.grip_only_test = False
+        self.current_motion = None
+        self.shot_preset = 2
+        self.shot_log = {}
+        self.pin_target = None
+
+        self._init_fingers()
+        self._init_arms()
+        self._load_motions()
+        self._init_supervisor()
+
+    # ---------------------------------------------------------------- fingers
+    def _init_fingers(self):
+        self.phalanx = []
+        for side in ("L", "R"):
+            for i in range(1, PHALANX_COUNT + 1):
+                motor = self.robot.getDevice(f"{side}Phalanx{i}")
+                if motor is not None:
+                    self.phalanx.append(motor)
+        self.hand_angle = HAND_OPEN
+        self.hand_target = HAND_OPEN
+        self._set_fingers(HAND_OPEN)
+
+    def _set_fingers(self, angle):
+        for motor in self.phalanx:
+            lo, hi = motor.getMinPosition(), motor.getMaxPosition()
+            motor.setPosition(angle if lo == hi else min(max(angle, lo), hi))
+
+    def _update_fingers(self):
+        """Close/open the fingers gradually instead of snapping."""
+        step = HAND_OPEN * self.dt / HAND_CLOSE_SECONDS
+        if self.hand_angle < self.hand_target:
+            self.hand_angle = min(self.hand_angle + step, self.hand_target)
+        elif self.hand_angle > self.hand_target:
+            self.hand_angle = max(self.hand_angle - step, self.hand_target)
+        self._set_fingers(self.hand_angle)
+
+    # ---------------------------------------------------------------- arms
+    def _init_arms(self):
+        self.arm = {name: self.robot.getDevice(name) for name in CARRY_POSE}
+        self.l_pitch_sensor = self.arm["LShoulderPitch"].getPositionSensor()
+        self.l_pitch_sensor.enable(self.ts)
+        print(f"Shoulder max speed: {self.arm['LShoulderPitch'].getMaxVelocity():.2f} rad/s")
+
+    def _set_arm(self, name, angle, speed_frac=1.0):
+        motor = self.arm[name]
+        motor.setVelocity(speed_frac * motor.getMaxVelocity())
+        motor.setPosition(angle)
+
+    def _set_arm_pose(self, pose):
+        for name, angle in pose.items():
+            self._set_arm(name, angle)
+
+    def _restore_arm_speed(self):
+        # Motion files only set positions, so a slowed motor would stay slow. Reset it.
+        for motor in self.arm.values():
+            motor.setVelocity(motor.getMaxVelocity())
+
+    # ---------------------------------------------------------------- motions
+    def _load_motions(self):
+        self.motions = {}
+        for key, filename in MOTION_FILES.items():
+            motion = Motion(MOTION_DIR + filename)
+            if motion.isValid():
+                self.motions[key] = motion
+            else:
+                print(f"Motion missing: {MOTION_DIR}{filename}")
+
+    def start_motion(self, key):
+        motion = self.motions.get(key)
+        if motion is None:
+            return False
+        if self.current_motion is not None:
+            self.current_motion.stop()
+        motion.play()
+        self.current_motion = motion
+        return True
+
+    def _motion_over(self, key):
+        motion = self.motions.get(key)
+        return motion is not None and motion.isOver()
+
+    def _motion_busy(self):
+        return self.current_motion is not None and not self.current_motion.isOver()
+
+    # ---------------------------------------------------------------- supervisor setup
+    def _init_supervisor(self):
+        r = self.robot
+        self.robot_node = r.getSelf()
+        self.ball = r.getFromDef("BASKETBALL")
+        self.visual = r.getFromDef("CARRIED_BASKETBALL_VISUAL")
+        self.ball_tr = self.ball.getField("translation") if self.ball else None
+        self.visual_tr = self.visual.getField("translation") if self.visual else None
+        if not (self.ball_tr and self.visual_tr):
+            print("SETUP ERROR: the NAO needs supervisor TRUE, and the world needs "
+                  "DEF BASKETBALL and DEF CARRIED_BASKETBALL_VISUAL.")
+        self.park = PARK_ON_PAD if r.getFromDef("PARKING_PAD") else PARK_FALLBACK
+        if self.park == PARK_FALLBACK:
+            print("No DEF PARKING_PAD: parking the real ball inside the arena (camera may see it).")
+        if self.visual_tr:
+            self.visual_tr.setSFVec3f(list(VISUAL_PARK))
+        self.ball_attached = False
+        self.offset = list(CARRY_OFFSET)
+
+    # ---------------------------------------------------------------- assisted grasp
+    def _carried_position(self):
+        """World position of the carry spot: torso position + R * offset."""
+        p = self.robot_node.getPosition()
+        R = self.robot_node.getOrientation()
+        if not (finite(p) and finite(R)):
+            print("INVALID NAO POSE (NaN/Inf): reset the simulation.")
+            return None
+        off = local_to_world(R, self.offset)
+        return [p[i] + off[i] for i in range(3)]
+
+    def _park_real_ball(self):
+        self.ball_tr.setSFVec3f(list(self.park))
+        self.ball.setVelocity([0.0] * 6)
+        self.ball.resetPhysics()
+
+    def attach_ball(self):
+        if self.ball_attached:
+            return True
+        if not (self.ball_tr and self.visual_tr):
+            print("Cannot attach: Supervisor setup incomplete.")
+            return False
+        p = self.robot_node.getPosition()
+        b = self.ball.getPosition()
+        R = self.robot_node.getOrientation()
+        if not (finite(p) and finite(b) and finite(R)):
+            print("Grasp rejected: invalid NAO/ball pose. Reset the simulation.")
+            return False
+
+        delta = [b[i] - p[i] for i in range(3)]
+        dist = math.sqrt(sum(d * d for d in delta))
+        local = world_to_local(R, delta)
+        print(f"Measured offset: ({local[0]:.3f}, {local[1]:.3f}, {local[2]:.3f}) m, "
+              f"distance {dist:.3f} m")
+        in_front = GRASP_X_RANGE[0] <= local[0] <= GRASP_X_RANGE[1] and abs(local[1]) <= GRASP_MAX_Y
+        if dist > GRASP_MAX_DISTANCE or not in_front:
+            print("Grasp not engaged: the ball isn't in front of both hands.")
+            return False
+
+        self.offset = list(CARRY_OFFSET)  # snap: same spot between the hands every grab
+        target = self._carried_position()
+        if target is None:
+            return False
+        self._park_real_ball()
+        self.visual_tr.setSFVec3f(target)
+        self.ball_attached = True
+        print("Assisted grasp ENGAGED: ball snapped between the hands.")
+        return True
+
+    def _follow_ball(self):
+        if self.ball_attached:
+            target = self._carried_position()
+            if target is not None:
+                self.visual_tr.setSFVec3f(target)
+
+    def drop_ball(self):
+        """Put the real ball just in front of the hands and let it fall."""
+        if not self.ball_attached:
+            print("The ball isn't attached.")
+            return
+        target = self._carried_position()
+        if target is None:
+            return
+        R = self.robot_node.getOrientation()
+        forward = local_to_world(R, [1.0, 0.0, 0.0])
+        target = [target[i] + 0.12 * forward[i] for i in range(3)]
+        target[2] += 0.035  # z is up in this world
+        self.visual_tr.setSFVec3f(list(VISUAL_PARK))
+        self.ball_tr.setSFVec3f(target)
+        self.ball.resetPhysics()
+        self.ball.setVelocity([0.0] * 6)
+        self.ball_attached = False
+        self.hand_target = HAND_OPEN
+        print("Ball dropped.")
+
+    # ---------------------------------------------------------------- physics shot
+    def start_shot(self):
+        if not self.ball_attached:
+            print("Pick up the ball first.")
+            return
+        if self.current_motion is not None:
+            self.current_motion.stop()
+            self.current_motion = None
+        self._set_arm_pose(CARRY_POSE)  # guaranteed starting pose
+        self._enter(SHOT_PREP)
+        print(f"Shot preset {self.shot_preset} "
+              f"({SHOT_PRESETS[self.shot_preset]:.0%} of max shoulder speed).")
+
+    def _handoff_to_physics(self):
+        """Swap the look-alike for the real ball at the exact same spot, then squeeze."""
+        target = self._carried_position()
+        if target is None:
+            return False
+        self.visual_tr.setSFVec3f(list(VISUAL_PARK))
+        self.ball_attached = False
+        self.pin_target = target
+        self.ball_tr.setSFVec3f(target)
+        self.ball.resetPhysics()
+        self.ball.setVelocity([0.0] * 6)
+        # LShoulderRoll + = outward, RShoulderRoll - = outward, so these move both arms inward.
+        self._set_arm("LShoulderRoll", CARRY_POSE["LShoulderRoll"] - SQUEEZE_ROLL)
+        self._set_arm("RShoulderRoll", CARRY_POSE["RShoulderRoll"] + SQUEEZE_ROLL)
+        return True
+
+    def _pin_ball(self):
+        """Hold the real ball still while the arms close on it (it would fall otherwise)."""
+        self.ball_tr.setSFVec3f(self.pin_target)
+        self.ball.setVelocity([0.0] * 6)
+
+    def _start_sweep(self):
+        frac = SHOT_PRESETS[self.shot_preset]
+        self._set_arm("LShoulderPitch", END_PITCH, frac)
+        self._set_arm("RShoulderPitch", END_PITCH, frac)
+
+    def _release(self):
+        self._set_arm("LShoulderRoll", CARRY_POSE["LShoulderRoll"] + RELEASE_ROLL)
+        self._set_arm("RShoulderRoll", CARRY_POSE["RShoulderRoll"] - RELEASE_ROLL)
+        self.hand_target = HAND_OPEN
+
+        v = list(self.ball.getVelocity())
+        if RELEASE_BOOST != 1.0:
+            v[:3] = [c * RELEASE_BOOST for c in v[:3]]
+            self.ball.setVelocity(v)
+        pos = self.ball.getPosition()
+        horizontal = math.hypot(v[0], v[1])
+        speed = math.hypot(horizontal, v[2])
+        angle = math.degrees(math.atan2(v[2], horizontal))
+        self.shot_log = {"release": list(pos), "peak": pos[2], "landing": None}
+        print(f"RELEASE: {speed:.2f} m/s at {angle:.0f} deg, height {pos[2]:.2f} m"
+              + (f" (boost x{RELEASE_BOOST})" if RELEASE_BOOST != 1.0 else ""))
+
+    def _track_ball(self):
+        pos = self.ball.getPosition()
+        log = self.shot_log
+        log["peak"] = max(log["peak"], pos[2])
+        if log["landing"] is None and self.phase_time > 0.05 and pos[2] <= BALL_RADIUS + 0.01:
+            log["landing"] = list(pos)
+
+    def _report_shot(self):
+        log = self.shot_log
+        r = log["release"]
+        msg = f"SHOT preset {self.shot_preset}: peak height {log['peak']:.2f} m"
+        if log["landing"] is not None:
+            d = math.hypot(log["landing"][0] - r[0], log["landing"][1] - r[1])
+            msg += f", landed {d:.2f} m from the release point"
+        print(msg)
+
+    def _update_shot(self):
+        self.phase_time += self.dt
+        if self.posture == SHOT_PREP:
+            if self.phase_time >= SHOT_PREP_SECONDS:
+                self._enter(SHOT_PIN if self._handoff_to_physics() else STANDING)
+        elif self.posture == SHOT_PIN:
+            self._pin_ball()
+            if self.phase_time >= PIN_SECONDS:
+                self._start_sweep()
+                self._enter(SHOT_SWEEP)
+        elif self.posture == SHOT_SWEEP:
+            if self.ball.getPosition()[2] < self.pin_target[2] - SLIP_DROP:
+                print("Ball slipped out of the squeeze: raise SQUEEZE_ROLL or the ball's friction.")
+                self.shot_log = {"release": list(self.ball.getPosition()), "peak": 0.0, "landing": None}
+                self._enter(SHOT_FOLLOW)
+            elif (self.l_pitch_sensor.getValue() <= RELEASE_PITCH
+                  or self.phase_time >= SWEEP_TIMEOUT):
+                self._release()
+                self._enter(SHOT_FOLLOW)
+        elif self.posture == SHOT_FOLLOW:
+            self._track_ball()
+            if self.phase_time >= FOLLOW_SECONDS:
+                self._report_shot()
+                self._restore_arm_speed()
+                self._enter(STANDING)
+
+    # ---------------------------------------------------------------- posture
+    def _enter(self, state):
+        self.posture = state
+        self.phase_time = 0.0
+
+    def _start_grip(self, test_only):
+        self.grip_only_test = test_only
+        self.hand_target = HAND_CARRY
+        self.grip_settle = GRIP_SETTLE_SECONDS
+        self.posture = PREPARING_GRIP
+
+    def _update_posture(self):
+        if self.posture == PREPARING_GRIP:
+            # Close the fingers partway, wait a moment, then attach and (maybe) stand.
+            if abs(self.hand_angle - HAND_CARRY) <= 0.005:
+                self.grip_settle -= self.dt
+                if self.grip_settle <= 0.0:
+                    if not self.attach_ball():
+                        self.posture = SQUATTED
+                        print("Pickup aborted: line the ball up with the hands first.")
+                    elif self.grip_only_test:
+                        self.posture = SQUATTED
+                        print("Grip test complete. Press L to stand.")
+                    elif self.start_motion("stand_from_squat"):
+                        self.posture = STANDING_UP
+                        print("Grip reached; standing up.")
+                    else:
+                        self.posture = SQUATTED
+            return
+        if self.posture == SQUATTING and self._motion_over("squat"):
+            self.posture = SQUATTED
+            self.current_motion = None
+            print("Squat complete. Press L to grab and stand.")
+        elif self.posture == STANDING_UP and self._motion_over("stand_from_squat"):
+            self.posture = STANDING
+            self.current_motion = None
+            print("Standing.")
+
+    def update(self):
+        self._update_fingers()
+        if self.posture in SHOT_STATES:
+            self._update_shot()
+        else:
+            self._update_posture()
+        self._follow_ball()
+
+    # ---------------------------------------------------------------- keyboard
+    def handle_key(self, key):
+        if self.posture in SHOT_STATES:
+            return
+
+        if key == Keyboard.UP:
+            self.hand_target = HAND_OPEN
+            if self.ball_attached:
+                self.drop_ball()
+            if self.posture == PREPARING_GRIP:
+                self.posture = SQUATTED
+            return
+        if key == Keyboard.DOWN:
+            self.hand_target = HAND_CLOSED
+            if self.posture == PREPARING_GRIP:
+                self.posture = SQUATTED
+            return
+        if key == ord("K"):
+            if self.posture == STANDING and not self._motion_busy() and self.start_motion("squat"):
+                self.posture = SQUATTING
+                print("Squatting...")
+            return
+        if key == ord("G"):
+            if self.posture == SQUATTED and not self.ball_attached:
+                self._start_grip(test_only=True)
+            return
+        if key == ord("L"):
+            if self.posture != SQUATTED:
+                print("L ignored: squat first.")
+            elif self.ball_attached:
+                if self.start_motion("stand_from_squat"):
+                    self.posture = STANDING_UP
+            else:
+                self._start_grip(test_only=False)
+            return
+        if key == ord("H"):
+            self.drop_ball()
+            return
+        if key in (ord("1"), ord("2"), ord("3")):
+            self.shot_preset = key - ord("0")
+            print(f"Shot preset {self.shot_preset} selected.")
+            return
+
+        if self.posture != STANDING:
+            return  # don't walk or shoot while squatted
+
+        carrying = self.ball_attached
+        actions = {
+            ord("W"): "forwards",
+            ord("S"): "backwards_carry" if carrying else "backwards",
+            ord("A"): "side_left_carry" if carrying else "side_left",
+            ord("D"): "side_right_carry" if carrying else "side_right",
+            Keyboard.LEFT: "turn_left",
+            Keyboard.RIGHT: "turn_right",
+        }
+        if key == ord("O"):
+            self.start_shot()
+        elif key in actions:
+            self.start_motion(actions[key])
+
+
+def main():
+    nao = NaoBasketball()
+    print("NAO: W/S walk, A/D sidestep, LEFT/RIGHT turn, UP open, DOWN fist, K squat, "
+          "G grip test, L grip+stand, H drop, 1/2/3 shot preset, O shoot.")
+    while nao.robot.step(nao.ts) != -1:
+        nao.update()
+        key = nao.keyboard.getKey()
+        if key != -1:
+            nao.handle_key(key)
+
+
+if __name__ == "__main__":
+    main()

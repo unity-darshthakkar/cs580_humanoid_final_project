@@ -182,7 +182,7 @@ Nao {
   hidden angularVelocity_58 -2.3512432935696558e-06 -7.547842170132777e-06 -3.2566299330210615e-05
   translation 0.005012662193080181 -0.003949443010028423 0.3053274434642279
   rotation 0.09918174147155032 0.2151669931624203 0.9715277387764664 0.008861742151611457
-  controller "humanoid_controller"
+  controller "nao_basketball"
   supervisor TRUE
 }
 DEF BASKETBALL Ball {
@@ -354,4 +354,10 @@ Solid {
       }
     ]
   }
+}
+
+DEF PARKING_PAD Solid {
+  translation 20 20 -0.05
+  boundingObject Box { size 0.5 0.5 0.1 }
+  name "ParkingPad"
 }
