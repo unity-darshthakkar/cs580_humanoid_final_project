@@ -74,7 +74,7 @@ RELEASE_ROLL = 0.45       # rad each arm swings outward at release to clear the 
 SWEEP_TIMEOUT = 2.0       # safety: release anyway if the sweep takes longer than this
 FOLLOW_SECONDS = 2.0      # how long to watch the ball after release
 # Sweep speed as a fraction of the shoulders' max speed: one preset per hoop setup.
-SHOT_PRESETS = {1: 0.55, 2: 0.75, 3: 1.0}
+SHOT_PRESETS = {1: 0.75, 2: 1.0, 3: 1.25}
 # 1.0 = pure physics. Above 1.0 multiplies the release velocity (an "assisted shot");
 # only use it if the measured release speed can't reach the hoop.
 RELEASE_BOOST = 2.6
