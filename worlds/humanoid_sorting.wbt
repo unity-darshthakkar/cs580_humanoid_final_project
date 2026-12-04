@@ -426,6 +426,21 @@ DEF HOOP_HIGH Solid {
   translation 1.05 1.15 0.11
   rotation 1 0 0 1.5708
   children [
+    Transform {
+      translation 0 -0.055 0
+      children [
+        Shape {
+          appearance PBRAppearance {
+            baseColor 0.3 0.3 0.3
+            roughness 0.8
+            metalness 0.2
+          }
+          geometry Box {
+            size 0.27 0.11 0.27
+          }
+        }
+      ]
+    }
     CadShape {
       url [
         "../objects/basketball_hoop/hoop.obj"
