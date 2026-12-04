@@ -8,7 +8,7 @@ Keys
   LEFT / RIGHT turn 90 degrees                UP / DOWN  open / close fingers
   K            squat                          G          grip test (stay squatted)
   L            grip + stand up                H          drop the ball
-  1 / 2    choose shot preset             O          shoot (physics throw)
+  1 / 2 / 3    choose shot preset             O          shoot (physics throw)
   SHIFT+arrows, F / B   while holding the ball: nudge it 1 cm (tune CARRY_OFFSET)
 
 How the ball works
@@ -17,7 +17,7 @@ How the ball works
   * The shot: the arms wind up and sweep upward. In "kinematic" mode (default) the ball
     follows the hands by forward kinematics, and at release it becomes a real physics
     ball with the hands' velocity. In "squeeze" mode the real ball is held by the arms
-    squeezing it. Only the sweep speed changes between the 2 presets.
+    squeezing it. Only the sweep speed changes between the 3 presets.
 """
 import math
 
@@ -75,7 +75,7 @@ RELEASE_ROLL = 0.45       # rad each arm swings outward at release to clear the 
 SWEEP_TIMEOUT = 2.0       # safety: release anyway if the sweep takes longer than this
 FOLLOW_SECONDS = 2.0      # how long to watch the ball after release
 # Sweep speed as a fraction of the shoulders' max speed: one preset per hoop setup.
-SHOT_PRESETS = {1: 0.8, 2: 1.0}
+SHOT_PRESETS = {1: 0.8, 2: 1.0, 3: 1.5}
 # 1.0 = pure physics. Above 1.0 multiplies the release velocity (an "assisted shot");
 # only use it if the measured release speed can't reach the hoop.
 RELEASE_BOOST = 2.6
@@ -673,7 +673,7 @@ class NaoBasketball:
         if key == ord("H"):
             self.drop_ball()
             return
-        if key in (ord("1"), ord("2")):
+        if key in (ord("1"), ord("2"), ord("3")):
             self.shot_preset = key - ord("0")
             print(f"Shot preset {self.shot_preset} selected.")
             return
@@ -699,7 +699,7 @@ class NaoBasketball:
 def main():
     nao = NaoBasketball()
     print("NAO: W/S walk, A/D sidestep, LEFT/RIGHT turn, UP open, DOWN fist, K squat, "
-          "G grip test, L grip+stand, H drop, 1/2 shot preset, O shoot.\n"
+          "G grip test, L grip+stand, H drop, 1/2/3 shot preset, O shoot.\n"
           "While holding the ball: SHIFT+arrows move it up/down/left/right, F/B forward/back.")
     last_key = -1
     while nao.robot.step(nao.ts) != -1:

@@ -1,7 +1,7 @@
 
-"""Randomly select one of two basketball hoop configurations.
+"""Randomly select one of three basketball hoop configurations.
 
-LOW and MEDIUM are the two supported hoop configurations.
+LOW, MEDIUM, and HIGH are the supported configurations.
 The selected label is ground truth for CNN training.
 """
 
@@ -9,8 +9,9 @@ import random
 
 # (label, DEF name, x, y, z, nominal rim height)
 SETUPS = (
-    ("LOW", "HOOP_LOW", 1.05, 0.97, -0.17, 0.76),
-    ("MEDIUM", "HOOP_MEDIUM", 1.05, 1.30, 0.00, 0.93),
+    ("LOW", "HOOP_LOW", 1.05, 0.85, -0.17, 0.76),
+    ("MEDIUM", "HOOP_MEDIUM", 1.05, 0.95, 0.00, 0.93),
+    ("HIGH", "HOOP_HIGH", 1.05, 1.15, 0.11, 1.04),
 )
 
 PARK_X = 20.0
@@ -18,7 +19,7 @@ PARK_Y = 20.0
 
 
 def randomize_hoops(supervisor):
-    """Select one of two hoops and hide the other."""
+    """Select one of three hoops and hide the other."""
 
     chosen = random.SystemRandom().choice(SETUPS)
 
