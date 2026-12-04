@@ -5,7 +5,7 @@ Still keyboard-driven for testing; the autonomous state machine is the next step
 
 Keys
   W / S        walk forward / backward        A / D      sidestep left / right
-  LEFT / RIGHT turn 60 degrees                UP / DOWN  open / close fingers
+  LEFT / RIGHT turn 90 degrees                UP / DOWN  open / close fingers
   K            squat                          G          grip test (stay squatted)
   L            grip + stand up                H          drop the ball
   1 / 2    choose shot preset             O          shoot (physics throw)
@@ -123,8 +123,8 @@ MOTION_FILES = {
     "side_left_carry": "SideStepLeftCarry.motion",
     "side_right": "SideStepRight.motion",
     "side_right_carry": "SideStepRightCarry.motion",
-    "turn_left": "TurnLeft60.motion",
-    "turn_right": "TurnRight60.motion",
+    "turn_left": "TurnLeft90.motion",
+    "turn_right": "TurnRight90.motion",
     "squat": "Squat.motion",
     "stand_from_squat": "StandFromSquat.motion",
 }
